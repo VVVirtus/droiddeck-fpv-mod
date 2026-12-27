@@ -1,0 +1,295 @@
+name: Build DroidDeck FPV Cardboard v1 Mod APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-fpv-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout DroidDeck 0.9.0
+        uses: actions/checkout@v4
+        with:
+          repository: Droid-Deck/DroidDeck
+          ref: 0.9.0
+          fetch-depth: 1
+
+      - name: Install build tools (Ninja + glslangValidator)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools
+
+      - name: Resolve pinned Android NDK
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          bash tools/ci/resolve-ndk.sh
+
+      - name: Apply FPV Goggles mod (Cardboard v1 + Poco F6)
+        run: |
+          set -euo pipefail
+
+          cat <<'EOF' > app/src/main/cpp/waylandcomp/src/cardboard.frag
+          #version 450
+          layout(binding = 0) uniform sampler2D Source;
+          layout(location = 0) in vec2 uv;
+          layout(location = 0) out vec4 outColor;
+
+          layout(push_constant) uniform PC {
+              vec4 ndc;
+              vec4 rot0;
+              vec4 rot1;
+              vec4 rot2;
+              vec4 lens;
+              vec4 view;
+              vec4 extra;
+          } pc;
+
+          const vec3 BACKDROP = vec3(0.015, 0.015, 0.02);
+
+          vec2 undistort(vec2 t, float scale) {
+              float r2 = dot(t, t);
+              return t * scale * (1.0 + pc.lens.x * r2 + pc.lens.y * r2 * r2);
+          }
+
+          vec3 sampleSharp(vec2 s) {
+              vec2 px = pc.extra.yz;
+              vec3 c  = texture(Source, s).rgb;
+              vec3 n  = texture(Source, s + vec2(0.0, -px.y)).rgb;
+              vec3 so = texture(Source, s + vec2(0.0,  px.y)).rgb;
+              vec3 w  = texture(Source, s + vec2(-px.x, 0.0)).rgb;
+              vec3 e  = texture(Source, s + vec2( px.x, 0.0)).rgb;
+              vec3 mn = min(c, min(min(n, so), min(w, e)));
+              vec3 mx = max(c, max(max(n, so), max(w, e)));
+              vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+              amp = sqrt(amp);
+              float peak = -1.0 / mix(8.0, 5.0, pc.extra.w);
+              vec3 wt = amp * peak;
+              return clamp((c + (n + so + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
+          }
+
+          vec3 eyeSample(vec2 tan, float eye) {
+              if (pc.view.z > 2.5) {
+                  float halfTanX = 0.78 * pc.rot2.w;
+                  float halfTanY = halfTanX / pc.view.y;
+                  vec2 s = vec2(tan.x / halfTanX, tan.y / halfTanY) * 0.5 + 0.5;
+                  if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return vec3(0.0);
+                  vec3 col = sampleSharp(s);
+                  vec2 edge = min(s, 1.0 - s);
+                  float borderFade = smoothstep(0.0, 0.012, min(edge.x, edge.y));
+                  return col * borderFade;
+              }
+              if (pc.view.z > 0.5) {
+                  float tanH = pc.lens.z;
+                  vec2 s = vec2(tan.x / (tanH * pc.view.w), tan.y / tanH) * 0.5 + 0.5;
+                  if (pc.view.z > 1.5) {
+                      vec2 fit = max(vec2(pc.view.w / pc.view.y, pc.view.y / pc.view.w), vec2(1.0));
+                      s = (s - 0.5) * fit + 0.5;
+                      if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return vec3(0.0);
+                      return texture(Source, s).rgb;
+                  }
+                  if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return vec3(0.0);
+                  return texture(Source, vec2((s.x + eye) * 0.5, s.y)).rgb;
+              }
+              mat3 R = transpose(mat3(pc.rot0.xyz, pc.rot1.xyz, pc.rot2.xyz));
+              vec3 d = R * normalize(vec3(tan.x, -tan.y, -1.0));
+              vec3 o = pc.extra.yzw + R * vec3((eye < 0.5 ? -1.0 : 1.0) * pc.rot0.w, 0.0, 0.0);
+              if (d.z > -1e-4) return BACKDROP;
+              float t = (-pc.rot1.w - o.z) / d.z;
+              if (t <= 0.0) return BACKDROP;
+              vec3 hit = o + d * t;
+              float halfW = pc.rot2.w, halfH = halfW / pc.view.y;
+              vec2 s = vec2(hit.x / halfW, -hit.y / halfH) * 0.5 + 0.5;
+              if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return BACKDROP;
+              return texture(Source, s).rgb;
+          }
+
+          void main() {
+              bool mono = pc.extra.x > 0.5;
+              float eye = mono || uv.x < 0.5 ? 0.0 : 1.0;
+              vec2 local = mono ? uv : vec2(uv.x * 2.0 - eye, uv.y);
+              float cx = mono ? 0.5 : 0.5 + (eye < 0.5 ? pc.view.x : -pc.view.x);
+              vec2 p = local - vec2(cx, 0.5);
+              float tanH = pc.lens.z;
+              vec2 t = vec2(p.x * pc.view.w, p.y) * 2.0 * tanH;
+
+              vec3 c;
+              if (pc.lens.w > 0.0) {
+                  c.r = eyeSample(undistort(t, 1.0 - pc.lens.w), eye).r;
+                  c.g = eyeSample(undistort(t, 1.0), eye).g;
+                  c.b = eyeSample(undistort(t, 1.0 + pc.lens.w), eye).b;
+              } else {
+                  c = eyeSample(undistort(t, 1.0), eye);
+              }
+              vec2 e = min(local, 1.0 - local);
+              float fade = smoothstep(0.0, 0.03, min(e.x * pc.view.w, e.y));
+              outColor = vec4(c * fade, 1.0);
+          }
+          EOF
+
+          glslangValidator -V --vn cardboard_frag_code \
+            -o app/src/main/cpp/waylandcomp/src/cardboard_frag.h \
+            app/src/main/cpp/waylandcomp/src/cardboard.frag
+
+          python3 - <<'PYEOF'
+          path = "app/src/main/cpp/waylandcomp/src/cardboard.c"
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          helper = """static int cardboard_is_fpv_mode(const struct cardboard_params *p) {
+              return !p->mono && p->source == CARDBOARD_SOURCE_SCREEN && fabsf(p->k1 - 0.441f) < 0.02f;
+          }
+
+          void cardboard_push_constants("""
+          assert "void cardboard_push_constants(" in src
+          src = src.replace("void cardboard_push_constants(", helper, 1)
+
+          old_end = """    out[20] = p->mono ? 1.0f : 0.0f;
+              out[21] = out[22] = out[23] = 0.0f;
+          }"""
+          new_end = """    out[20] = p->mono ? 1.0f : 0.0f;
+              out[21] = out[22] = out[23] = 0.0f;
+              if (cardboard_is_fpv_mode(p)) {
+                  float denom = 0.5f - p->lens_inset;
+                  float panel_w_mm = (denom > 0.1f && denom < 0.9f) ? (60.0f / denom) : 154.9f;
+                  if (panel_w_mm < 100.0f || panel_w_mm > 220.0f) panel_w_mm = 154.9f;
+                  float live_inset = clampf(0.5f - (p->ipd_m * 1000.0f) / panel_w_mm, -0.25f, 0.25f);
+                  float distort_scale = clampf(p->screen_dist_m / 3.0f, 0.0f, 1.5f);
+                  float zoom = clampf(p->screen_width_m / 4.0f, 0.4f, 2.5f);
+                  out[11] = zoom;
+                  out[12] = p->k1 * distort_scale;
+                  out[13] = p->k2 * distort_scale;
+                  out[15] = 0.0f;
+                  out[16] = live_inset;
+                  out[18] = 3.0f;
+                  out[21] = 1.0f / (float)(src_w > 0 ? src_w : 1280);
+                  out[22] = 1.0f / (float)(src_h > 0 ? src_h : 720);
+                  out[23] = 0.65f;
+              }
+          }"""
+          assert old_end in src
+          src = src.replace(old_end, new_end, 1)
+
+          old_tr = """void cardboard_push_translation(const struct cardboard_params *p, const float position[3], float out[24]) {
+              for (int i = 0; i < 3; ++i) out[21+i] = p->source == CARDBOARD_SOURCE_SCREEN && isfinite(position[i]) ? position[i] : 0.0f;
+          }"""
+          new_tr = """void cardboard_push_translation(const struct cardboard_params *p, const float position[3], float out[24]) {
+              if (cardboard_is_fpv_mode(p)) return;
+              for (int i = 0; i < 3; ++i) out[21+i] = p->source == CARDBOARD_SOURCE_SCREEN && isfinite(position[i]) ? position[i] : 0.0f;
+          }"""
+          assert old_tr in src
+          src = src.replace(old_tr, new_tr, 1)
+
+          old_pose = "if (g_set.enabled && g_set.source == CARDBOARD_SOURCE_SCREEN) g_changed = 1;"
+          new_pose = "if (g_set.enabled && g_set.source == CARDBOARD_SOURCE_SCREEN && !cardboard_is_fpv_mode(&g_set)) g_changed = 1;"
+          assert old_pose in src
+          src = src.replace(old_pose, new_pose, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(src)
+          print("cardboard.c patched successfully")
+          PYEOF
+
+      - name: Build patched libdroiddeckwayland.so (arm64-v8a)
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > app/src/main/cpp/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22.1)
+          project(droiddeck C CXX)
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -Wno-unused-function -Wimplicit-function-declaration")
+          set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+          set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+          add_subdirectory(adrenotools)
+          add_subdirectory(thirdparty/dxbc)
+          include(FetchContent)
+          set(ZEROFG_VULKAN_HEADERS_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
+          set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
+          FetchContent_Declare(zerofg
+              GIT_REPOSITORY https://github.com/hy300leosquizz-ctrl/ZeroFG.git
+              GIT_TAG 2d15f6e935aae056fabb57a8fde196475fb92a77
+              GIT_PROGRESS TRUE
+          )
+          FetchContent_MakeAvailable(zerofg)
+          set(DDFG_UPSTREAM "v0.3.0")
+          set(DDFG_CHAIN_SRC
+              framegen/ddfg/framegen.cpp
+              framegen/ddfg/framegen.hpp
+              framegen/ddfg/record_impl.inc
+              framegen/ddfg/config.hpp
+              framegen/ddfg/embedded_shaders.hpp
+              framegen/ddfg/ddfg_engine.cpp
+          )
+          set(DDFG_HASH_INPUT "")
+          foreach(f ${DDFG_CHAIN_SRC})
+              file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${f}" _h)
+              string(APPEND DDFG_HASH_INPUT "${_h}")
+          endforeach()
+          string(SHA256 DDFG_CHAIN_HASH_FULL "${DDFG_HASH_INPUT}")
+          string(SUBSTRING "${DDFG_CHAIN_HASH_FULL}" 0 12 DDFG_CHAIN_HASH)
+          add_subdirectory(waylandcomp)
+          EOF
+
+          cmake -S app/src/main/cpp -B build-fpv -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-fpv --target droiddeckwayland -j"$(nproc)"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            --strip-unneeded build-fpv/waylandcomp/libdroiddeckwayland.so
+
+      - name: Repackage and sign DroidDeck 0.9.0 APK
+        run: |
+          set -euo pipefail
+          curl -fsSL -o base.apk \
+            "https://github.com/Droid-Deck/DroidDeck/releases/download/0.9.0/DroidDeck-0.9.0.apk"
+
+          python3 - <<'PYEOF'
+          import zipfile
+
+          target_so = "lib/arm64-v8a/libdroiddeckwayland.so"
+          with open("build-fpv/waylandcomp/libdroiddeckwayland.so", "rb") as f:
+              new_so = f.read()
+
+          replaced = False
+          with zipfile.ZipFile("base.apk", "r") as zin, zipfile.ZipFile("mod-unsigned.apk", "w") as zout:
+              for item in zin.infolist():
+                  name = item.filename
+                  if name.startswith("META-INF/") and (
+                      name == "META-INF/MANIFEST.MF" or name.endswith((".SF", ".RSA", ".DSA", ".EC"))
+                  ):
+                      continue
+                  if name == target_so:
+                      zi = zipfile.ZipInfo(target_so)
+                      zi.compress_type = zipfile.ZIP_STORED
+                      zout.writestr(zi, new_so)
+                      replaced = True
+                  else:
+                      data = zin.read(name)
+                      zout.writestr(item, data, compress_type=item.compress_type)
+          assert replaced, f"{target_so} not found in base.apk"
+          print(f"Replaced {target_so} ({len(new_so)} bytes)")
+          PYEOF
+
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$TOOLS/zipalign" -p -f 4 mod-unsigned.apk mod-aligned.apk
+          "$TOOLS/apksigner" sign \
+            --ks keystore/testkey.p12 --ks-type PKCS12 --ks-pass pass:android \
+            --ks-key-alias testkey --key-pass pass:android \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk mod-aligned.apk
+          "$TOOLS/apksigner" verify --min-sdk-version 26 --verbose DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk
+
+      - name: Upload modded APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidDeck-0.9.0-FPV-CardboardV1-PocoF6
+          path: DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk
+          if-no-files-found: error
+          retention-days: 30
