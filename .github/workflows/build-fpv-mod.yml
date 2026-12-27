@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-fpv-apk:
@@ -293,3 +293,18 @@ jobs:
           path: DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish direct APK download (GitHub Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.9.0-fpv -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v0.9.0-fpv DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create v0.9.0-fpv DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk \
+              -R "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "DroidDeck 0.9.0 FPV Mod (Poco F6 + Cardboard v1)" \
+              --notes "Direct APK download for Poco F6 + Google Cardboard v1."
+          fi
