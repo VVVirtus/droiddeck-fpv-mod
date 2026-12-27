@@ -30,7 +30,7 @@ jobs:
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
           bash tools/ci/resolve-ndk.sh
 
-      - name: Apply FPV Goggles v2 mod (Poco F6 + Cardboard v1)
+      - name: Apply FPV Goggles v3 SuperView mod (Poco F6 + Cardboard v1)
         run: |
           set -euo pipefail
 
@@ -75,13 +75,33 @@ jobs:
 
           vec3 eyeSample(vec2 tan, float eye) {
               if (pc.view.z > 2.5) {
-                  float halfTanX = 0.90 * pc.rot2.w;
-                  float halfTanY = (halfTanX / pc.view.y) * pc.rot1.w;
-                  vec2 s = vec2(tan.x / halfTanX, tan.y / halfTanY) * 0.5 + 0.5;
-                  if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return vec3(0.0);
+                  float dNose = max(0.5 - abs(pc.view.x), 0.15);
+                  float tEdgeX = dNose * pc.view.w * 2.0 * pc.lens.z;
+                  float tanEdgeX = undistort(vec2(tEdgeX, 0.0), 1.0).x;
+
+                  float zoom  = pc.rot2.w;
+                  float vfill = pc.rot1.w;
+                  float halfTanX = tanEdgeX * 0.94 * zoom;
+                  float halfTanY = tanEdgeX * 0.96 * zoom * vfill;
+
+                  vec2 u = vec2(tan.x / halfTanX, tan.y / halfTanY);
+                  vec2 ut = vec2(u.x * (1.0 + 0.12 * u.y * u.y),
+                                 u.y * (1.0 + 0.12 * u.x * u.x));
+                  if (any(greaterThan(abs(ut), vec2(1.0)))) return vec3(0.0);
+
+                  float boxAspect = halfTanX / max(halfTanY, 1e-4);
+                  float ratio = pc.view.y / max(boxAspect, 0.4);
+                  float need = clamp((ratio - 1.0) * 0.5, 0.0, 0.45);
+                  float kx = clamp(need * 0.55, 0.0, 0.25);
+                  float ky = clamp(need * 0.40, 0.0, 0.18);
+                  vec2 v = vec2(
+                      ut.x * ((1.0 - kx) + kx * ut.x * ut.x),
+                      ut.y * ((1.0 + ky) - ky * ut.y * ut.y)
+                  );
+                  vec2 s = clamp(v * 0.5 + 0.5, vec2(0.0), vec2(1.0));
                   vec3 col = sampleSharp(s);
-                  vec2 edge = min(s, 1.0 - s);
-                  float borderFade = smoothstep(0.0, 0.012, min(edge.x, edge.y));
+                  vec2 edge = 1.0 - abs(ut);
+                  float borderFade = smoothstep(0.0, 0.015, min(edge.x, edge.y));
                   return col * borderFade;
               }
               if (pc.view.z > 0.5) {
@@ -162,17 +182,17 @@ jobs:
           new_end = """    out[20] = p->mono ? 1.0f : 0.0f;
               out[21] = out[22] = out[23] = 0.0f;
               if (cardboard_is_fpv_mode(p)) {
-                  /* Exact Poco F6 physical AMOLED dimensions: 154.5 x 69.5 mm (immune to HyperOS xdpi bug) */
+                  /* Exact Poco F6 physical AMOLED dimensions: 154.5 x 69.5 mm */
                   const float panel_w_mm = 154.5f;
                   float sep_mm = 38.0f + ((p->ipd_m * 1000.0f) - 50.0f) * 1.2f;
                   float live_inset = clampf(0.5f - sep_mm / panel_w_mm, -0.25f, 0.30f);
-                  float zoom = clampf(p->screen_width_m / 4.0f, 0.4f, 3.0f);
-                  float vstretch = clampf(0.85f + (p->screen_dist_m / 3.0f) * 0.55f, 0.85f, 2.2f);
-                  out[7]  = vstretch;
+                  float zoom = clampf(p->screen_width_m / 4.0f, 0.4f, 2.5f);
+                  float vfill = clampf(0.55f + (p->screen_dist_m / 3.0f) * 0.45f, 0.55f, 1.65f);
+                  out[7]  = vfill;
                   out[11] = zoom;
                   out[12] = 0.441f;
                   out[13] = 0.156f;
-                  out[14] = 0.8274f; /* exact Poco F6 half-height 34.75mm / 42mm lens */
+                  out[14] = 0.8274f;
                   out[15] = 0.0f;
                   out[16] = live_inset;
                   out[18] = 3.0f;
@@ -201,7 +221,7 @@ jobs:
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(src)
-          print("cardboard.c v2 patched successfully")
+          print("cardboard.c v3 patched successfully")
           PYEOF
 
       - name: Build patched libdroiddeckwayland.so (arm64-v8a)
@@ -314,6 +334,6 @@ jobs:
             gh release create v0.9.0-fpv DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk \
               -R "$GITHUB_REPOSITORY" \
               --target main \
-              --title "DroidDeck 0.9.0 FPV Mod v2 (Poco F6 + Cardboard v1)" \
-              --notes "v2: Hardcoded Poco F6 panel (154.5x69.5mm), wider IPD range (38-74mm), symmetric lens clipping (no doubling on zoom), full vertical lens fill."
+              --title "DroidDeck 0.9.0 FPV Mod v3 SuperView (Poco F6 + Cardboard v1)" \
+              --notes "v3 SuperView: 100% of game screen visible inside round lens + 100% full-lens fill + natural center proportions."
           fi
