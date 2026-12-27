@@ -30,7 +30,7 @@ jobs:
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
           bash tools/ci/resolve-ndk.sh
 
-      - name: Apply FPV Goggles mod (Cardboard v1 + Poco F6)
+      - name: Apply FPV Goggles v2 mod (Poco F6 + Cardboard v1)
         run: |
           set -euo pipefail
 
@@ -75,8 +75,8 @@ jobs:
 
           vec3 eyeSample(vec2 tan, float eye) {
               if (pc.view.z > 2.5) {
-                  float halfTanX = 0.78 * pc.rot2.w;
-                  float halfTanY = halfTanX / pc.view.y;
+                  float halfTanX = 0.90 * pc.rot2.w;
+                  float halfTanY = (halfTanX / pc.view.y) * pc.rot1.w;
                   vec2 s = vec2(tan.x / halfTanX, tan.y / halfTanY) * 0.5 + 0.5;
                   if (any(lessThan(s, vec2(0.0))) || any(greaterThan(s, vec2(1.0)))) return vec3(0.0);
                   vec3 col = sampleSharp(s);
@@ -126,6 +126,13 @@ jobs:
               } else {
                   c = eyeSample(undistort(t, 1.0), eye);
               }
+              if (pc.view.z > 2.5) {
+                  float dNose = 0.5 - abs(pc.view.x);
+                  float symX = dNose - abs(p.x);
+                  float symFade = smoothstep(0.0, 0.02, symX) * smoothstep(0.0, 0.02, min(local.y, 1.0 - local.y));
+                  outColor = vec4(c * symFade, 1.0);
+                  return;
+              }
               vec2 e = min(local, 1.0 - local);
               float fade = smoothstep(0.0, 0.03, min(e.x * pc.view.w, e.y));
               outColor = vec4(c * fade, 1.0);
@@ -155,15 +162,17 @@ jobs:
           new_end = """    out[20] = p->mono ? 1.0f : 0.0f;
               out[21] = out[22] = out[23] = 0.0f;
               if (cardboard_is_fpv_mode(p)) {
-                  float denom = 0.5f - p->lens_inset;
-                  float panel_w_mm = (denom > 0.1f && denom < 0.9f) ? (60.0f / denom) : 154.9f;
-                  if (panel_w_mm < 100.0f || panel_w_mm > 220.0f) panel_w_mm = 154.9f;
-                  float live_inset = clampf(0.5f - (p->ipd_m * 1000.0f) / panel_w_mm, -0.25f, 0.25f);
-                  float distort_scale = clampf(p->screen_dist_m / 3.0f, 0.0f, 1.5f);
-                  float zoom = clampf(p->screen_width_m / 4.0f, 0.4f, 2.5f);
+                  /* Exact Poco F6 physical AMOLED dimensions: 154.5 x 69.5 mm (immune to HyperOS xdpi bug) */
+                  const float panel_w_mm = 154.5f;
+                  float sep_mm = 38.0f + ((p->ipd_m * 1000.0f) - 50.0f) * 1.2f;
+                  float live_inset = clampf(0.5f - sep_mm / panel_w_mm, -0.25f, 0.30f);
+                  float zoom = clampf(p->screen_width_m / 4.0f, 0.4f, 3.0f);
+                  float vstretch = clampf(0.85f + (p->screen_dist_m / 3.0f) * 0.55f, 0.85f, 2.2f);
+                  out[7]  = vstretch;
                   out[11] = zoom;
-                  out[12] = p->k1 * distort_scale;
-                  out[13] = p->k2 * distort_scale;
+                  out[12] = 0.441f;
+                  out[13] = 0.156f;
+                  out[14] = 0.8274f; /* exact Poco F6 half-height 34.75mm / 42mm lens */
                   out[15] = 0.0f;
                   out[16] = live_inset;
                   out[18] = 3.0f;
@@ -192,7 +201,7 @@ jobs:
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(src)
-          print("cardboard.c patched successfully")
+          print("cardboard.c v2 patched successfully")
           PYEOF
 
       - name: Build patched libdroiddeckwayland.so (arm64-v8a)
@@ -305,6 +314,6 @@ jobs:
             gh release create v0.9.0-fpv DroidDeck-0.9.0-FPV-CardboardV1-PocoF6.apk \
               -R "$GITHUB_REPOSITORY" \
               --target main \
-              --title "DroidDeck 0.9.0 FPV Mod (Poco F6 + Cardboard v1)" \
-              --notes "Direct APK download for Poco F6 + Google Cardboard v1."
+              --title "DroidDeck 0.9.0 FPV Mod v2 (Poco F6 + Cardboard v1)" \
+              --notes "v2: Hardcoded Poco F6 panel (154.5x69.5mm), wider IPD range (38-74mm), symmetric lens clipping (no doubling on zoom), full vertical lens fill."
           fi
